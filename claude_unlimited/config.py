@@ -76,6 +76,7 @@ class Profile:
     token_threshold: Optional[int] = None  # api kind only, optional: lifetime cumulative tokens at which Rotation stops picking this Profile. The api-kind analogue of switch_threshold, since an API key has no session-percentage window to measure against.
     tag_color: Optional[str] = None  # cosmetic only
     account_uuid: Optional[str] = None  # oauth kind only: the account identity Anthropic expects in the request body
+    org_uuid: Optional[str] = None
     plan: Optional[str] = None  # oauth kind only: "max" | "pro" | "ultra" | "team" | "team_premium" | "enterprise" (ultra: neither Max nor Pro flag set, see anthropic_oauth.plan_from_account) | None (not yet detected), from anthropic_oauth.fetch_account_profile
     credential_updated_at: Optional[str] = None  # ISO timestamp bumped by profiles.update_credential(), so the live Gateway can notice a re-auth and clear a stuck AUTH_INVALID state
     claude_config_dir: Optional[str] = None  # oauth kind only: an isolated CLAUDE_CONFIG_DIR this Profile was authenticated under via `claude-unlimited add-account`, so it can be re-authenticated without touching another account's session. None for a Profile added by paste or "Import current login".
@@ -277,6 +278,7 @@ def load_pool() -> Pool:
             token_threshold=p.get("token_threshold"),
             tag_color=p.get("tag_color"),
             account_uuid=p.get("account_uuid"),
+            org_uuid=p.get("org_uuid") if isinstance(p.get("org_uuid"), str) else None,
             plan=p.get("plan"),
             credential_updated_at=p.get("credential_updated_at"),
             claude_config_dir=p.get("claude_config_dir"),

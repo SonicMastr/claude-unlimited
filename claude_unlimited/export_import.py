@@ -25,7 +25,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from . import activity as activity_module
 from . import openai_credential, secret_store
-from .profiles import _same_chatgpt_user
+from .profiles import AmbiguousAccountError, _same_chatgpt_user, match_oauth_profile, profile_org_uuid
 from .config import CONFIG_LOCK, Profile, load_pool, normalize_forced_subagents, save_pool
 
 BUNDLE_VERSION = 1
@@ -61,6 +61,7 @@ class ExportedProfile:
     token_threshold: Optional[int]
     tag_color: Optional[str]
     account_uuid: Optional[str]
+    org_uuid: Optional[str]
     credential: str  # the one place a secret is ever put in a serializable structure
     # The account's tier ("max"/"pro"), which only the add-account and
     # import-login flows ever discover. Nothing recomputes it for an oauth
@@ -108,7 +109,8 @@ def build_export_bundle(
                 automatic=p.automatic, default_model=p.default_model, force_model=p.force_model,
                 monthly_budget_cap=p.monthly_budget_cap,
                 token_threshold=p.token_threshold,
-                tag_color=p.tag_color, account_uuid=p.account_uuid, credential=cred,
+                tag_color=p.tag_color, account_uuid=p.account_uuid,
+                org_uuid=profile_org_uuid(p) if p.kind == "oauth" else None, credential=cred,
                 plan=p.plan, codex_model=p.codex_model, codex_reasoning_effort=p.codex_reasoning_effort,
                 forced_for_subagents=p.forced_for_subagents,
                 leave_on_fable_limit=p.leave_on_fable_limit,
@@ -209,7 +211,8 @@ def apply_import(
             pool = load_pool()
             # Scoped by kind and auth_mode: a Claude login and a ChatGPT one
             # (or a ChatGPT key) can store the same id without being one account.
-            by_account = {(p.kind, p.auth_mode, p.account_uuid): p for p in pool.profiles if p.account_uuid}
+            by_account = {(p.kind, p.auth_mode, p.account_uuid): p for p in pool.profiles
+                          if p.account_uuid and p.kind != "oauth"}
             for item in parsed.profiles:
                 cred = None
                 if item.get("kind") == "codex" and item.get("auth_mode") == "chatgpt_subscription" \
@@ -222,6 +225,13 @@ def apply_import(
                             cred.account_id, cred.id_token)}
                 key = (item.get("kind"), item.get("auth_mode", "api_key"), item.get("account_uuid"))
                 existing = by_account.get(key) if item.get("account_uuid") else None
+                item_org_uuid = item.get("org_uuid") if isinstance(item.get("org_uuid"), str) else None
+                if item.get("kind") == "oauth" and item.get("account_uuid"):
+                    try:
+                        existing = match_oauth_profile(pool.profiles, item["account_uuid"],
+                                                       item_org_uuid, item.get("plan"))
+                    except AmbiguousAccountError:
+                        existing = None
                 if existing is None and cred is not None and cred.account_id \
                         and item.get("account_uuid") != cred.account_id:
                     # The local row may predate the user-scoped key and still
@@ -251,6 +261,7 @@ def apply_import(
                         leave_on_fable_limit=item.get("leave_on_fable_limit") is True,
                         token_expires_at=item.get("token_expires_at") if isinstance(item.get("token_expires_at"), int) else None,
                         account_uuid=item.get("account_uuid") or existing.account_uuid,
+                        org_uuid=item_org_uuid or existing.org_uuid,
                     )
                     pool.profiles = [updated if p.id == existing.id else p for p in pool.profiles]
                     result["profiles_updated"] += 1
@@ -266,7 +277,8 @@ def apply_import(
                         force_model=item.get("force_model"),
                     monthly_budget_cap=item.get("monthly_budget_cap"), token_threshold=item.get("token_threshold"),
                     tag_color=item.get("tag_color"),
-                    account_uuid=item.get("account_uuid"), plan=item.get("plan"),
+                    account_uuid=item.get("account_uuid"),
+                    org_uuid=item_org_uuid if item.get("kind") == "oauth" else None, plan=item.get("plan"),
                     codex_model=item.get("codex_model"), codex_reasoning_effort=item.get("codex_reasoning_effort"),
                     forced_for_subagents=bool(item.get("forced_for_subagents", False)),
                     leave_on_fable_limit=item.get("leave_on_fable_limit") is True,

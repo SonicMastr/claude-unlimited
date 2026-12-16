@@ -1918,6 +1918,7 @@ def add_account() -> int:
             plan=anthropic_oauth.plan_from_account(account),
             refresh_token=imported.refresh_token, expires_at=imported.expires_at,
             claude_config_dir=str(config_dir),
+            org_uuid=account.org_uuid, org_name=account.org_name,
         )
     except (profile_repo.ValidationError, profile_repo.ProfileRepositoryError) as exc:
         print(f"Logged in, but could not save the profile: {exc}", file=sys.stderr)
@@ -1934,12 +1935,23 @@ def add_account() -> int:
     print(f"\n{'Refreshed existing profile' if reused else 'Added profile'}: {profile.name}")
     if account.org_name:
         print(f"  Organization: {account.org_name}")
-    tier = {"ultra": "Ultra", "max": "Max", "pro": "Pro"}.get(anthropic_oauth.plan_from_account(account), "unknown tier")
+    tier = {"ultra": "Ultra", "max": "Max", "pro": "Pro", "team": "Team", "team_premium": "Team Premium",
+            "enterprise": "Enterprise"}.get(anthropic_oauth.plan_from_account(account), "unknown tier")
     print(f"  Plan: {tier}")
     print("\nManage priority, threshold, and everything else for it from the Dashboard.")
     return 0
 
 
+
+
+def _logged_into_other_organization(target, target_org_uuid: Optional[str], account, account_plan: Optional[str]) -> bool:
+    if target_org_uuid and account.org_uuid:
+        return target_org_uuid != account.org_uuid
+    belongs_to_sibling = any(
+        p.id != target.id and p.kind == "oauth" and p.account_uuid == account.account_uuid
+        and p.org_uuid and p.org_uuid == account.org_uuid
+        for p in load_pool().profiles)
+    return belongs_to_sibling or not profile_repo.plans_can_share_organization(target.plan, account_plan)
 
 
 def add_codex_account() -> int:
@@ -2174,6 +2186,9 @@ def reauth(port: int) -> int:
     # isolated dir of its own, so give it a fresh one the way add-account
     # does for a new Profile.
     fresh_dir = not target.claude_config_dir
+    target_org_uuid = profile_repo.profile_org_uuid(target)
+    if target_org_uuid and not target.org_uuid:
+        profile_repo.remember_org_uuid(target.id, target_org_uuid)
     config_dir = (Path(target.claude_config_dir) if target.claude_config_dir
                   else CLAUDE_ACCOUNTS_DIR / secrets.token_hex(8))
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -2200,6 +2215,7 @@ def reauth(port: int) -> int:
             _discard_login_dir(config_dir, claude=True)
         return 1
 
+    account_plan = anthropic_oauth.plan_from_account(account)
     if target.account_uuid and account.account_uuid != target.account_uuid:
         print(
             f"\nYou logged into a DIFFERENT account than {target.name} was originally added with — "
@@ -2211,12 +2227,28 @@ def reauth(port: int) -> int:
             _discard_login_dir(config_dir, claude=True)
         return 1
 
+    if target.account_uuid and _logged_into_other_organization(target, target_org_uuid, account, account_plan):
+        print(
+            f"\nYou logged into the same account as {target.name}, but under a DIFFERENT organization"
+            f"{' (' + account.org_name + ')' if account.org_name else ''} — refusing to overwrite it. "
+            "Run `claude-unlimited reauth` again and pick this Profile's own organization on the login "
+            "page, or `claude-unlimited add-account` to add the other organization as its own Profile.",
+            file=sys.stderr,
+        )
+        if fresh_dir:
+            _discard_login_dir(config_dir, claude=True)
+        else:
+            print("This Profile's saved login directory now holds the other organization's session; "
+                  "its stored credential is unchanged.", file=sys.stderr)
+        return 1
+
     try:
         profile, _reused = profile_repo.upsert_oauth_profile(
             name=target.name, account_uuid=account.account_uuid, credential=imported.access_token,
-            plan=anthropic_oauth.plan_from_account(account),
+            plan=account_plan,
             refresh_token=imported.refresh_token, expires_at=imported.expires_at,
             claude_config_dir=str(config_dir),
+            org_uuid=account.org_uuid, org_name=account.org_name,
         )
     except (profile_repo.ValidationError, profile_repo.ProfileRepositoryError) as exc:
         print(f"Logged in, but could not save the profile: {exc}", file=sys.stderr)

@@ -370,6 +370,7 @@ def _profile_to_public_dict(p, runtime=None, usage=None, in_use_now=False, model
         "token_threshold": p.token_threshold,
         "tag_color": p.tag_color,
         "account_uuid": p.account_uuid,
+        "org_uuid": getattr(p, "org_uuid", None),
         "plan": p.plan,
         # Set only for a `claude setup-token` token (epoch ms): it cannot be
         # refreshed, so the card shows when it runs out.
@@ -1137,6 +1138,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 # refresh token, inference scope only (no profile lookup).
                 long_lived = body.pop("long_lived", False) is True and body.get("kind") == "oauth"
                 long_lived_expires_at = None
+                resolved_org_uuid = None
                 if long_lived:
                     if body.get("plan") in ("", "auto"):
                         body.pop("plan")
@@ -1171,9 +1173,17 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                         return
                     body["account_uuid"] = account.account_uuid
                     body["plan"] = body.get("plan") or anthropic_oauth.plan_from_account(account)
+                    resolved_org_uuid = account.org_uuid
 
-                existing = profile_repo.find_by_account_uuid(body["account_uuid"], kind="oauth") if body.get("kind") == "oauth" and body.get("account_uuid") else None
+                body.pop("org_uuid", None)
+                existing = profile_repo.find_by_account_uuid(
+                    body["account_uuid"], kind="oauth", org_uuid=resolved_org_uuid, plan=body.get("plan"),
+                ) if body.get("kind") == "oauth" and body.get("account_uuid") else None
+                if resolved_org_uuid:
+                    body["org_uuid"] = resolved_org_uuid
                 if existing is not None:
+                    if resolved_org_uuid:
+                        profile_repo.remember_org_uuid(existing.id, resolved_org_uuid)
                     profile_repo.update_credential(existing.id, credential, expires_at=long_lived_expires_at)
                     changes = {"plan": body["plan"]} if "plan" in body else {}
                     # Replacing the credential replaces what kind of token it
@@ -1258,6 +1268,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 profile_out, reused = profile_repo.upsert_oauth_profile(
                     name=name, account_uuid=account.account_uuid, credential=imported.access_token,
                     plan=plan, refresh_token=imported.refresh_token, expires_at=imported.expires_at,
+                    org_uuid=account.org_uuid, org_name=account.org_name,
                 )
                 status = 200 if reused else 201
                 if not reused:

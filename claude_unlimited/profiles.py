@@ -8,9 +8,11 @@ pure local state management and runs without the proxy.
 
 from __future__ import annotations
 
+import json
 import secrets
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from . import activity, connectors, net_scope, oauth_credential, openai_credential, secret_store
@@ -152,12 +154,81 @@ def list_profiles() -> list[Profile]:
     return load_pool().profiles
 
 
-def find_by_account_uuid(account_uuid: str, *, kind: str) -> Optional[Profile]:
+_ORGANIZATION_SEAT_PLANS = ("team", "team_premium", "enterprise")
+
+
+class AmbiguousAccountError(ValidationError):
+    pass
+
+
+def _plan_family(plan: Optional[str]) -> Optional[str]:
+    if not plan:
+        return None
+    return "organization" if plan in _ORGANIZATION_SEAT_PLANS else "personal"
+
+
+def plans_can_share_organization(a: Optional[str], b: Optional[str]) -> bool:
+    return _plan_family(a) is None or _plan_family(b) is None or _plan_family(a) == _plan_family(b)
+
+
+def remember_org_uuid(profile_id: str, org_uuid: str) -> None:
+    with CONFIG_LOCK:
+        pool = load_pool()
+        pool.profiles = [replace(p, org_uuid=org_uuid) if p.id == profile_id and not p.org_uuid else p
+                         for p in pool.profiles]
+        save_pool(pool)
+
+
+def _login_dir_org_uuid(profile: Profile) -> Optional[str]:
+    if not profile.claude_config_dir:
+        return None
+    try:
+        data = json.loads((Path(profile.claude_config_dir) / ".claude.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    oauth_account = data.get("oauthAccount") if isinstance(data, dict) else None
+    org_uuid = oauth_account.get("organizationUuid") if isinstance(oauth_account, dict) else None
+    return org_uuid if isinstance(org_uuid, str) and org_uuid else None
+
+
+def profile_org_uuid(profile: Profile) -> Optional[str]:
+    return profile.org_uuid or _login_dir_org_uuid(profile)
+
+
+def match_oauth_profile(profiles: list[Profile], account_uuid: str, org_uuid: Optional[str] = None,
+                        plan: Optional[str] = None) -> Optional[Profile]:
+    """One account can hold a seat in several organisations (a personal plan
+    and a Team plan on the same email), each its own Profile. Matched by
+    account AND organisation; a Profile saved before organisations were
+    recorded is matched by its login directory's organisation, else by
+    whether its plan could belong to the same organisation."""
+    candidates = [p for p in profiles if p.kind == "oauth" and p.account_uuid == account_uuid]
+    if org_uuid is None:
+        compatible = [p for p in candidates if plans_can_share_organization(p.plan, plan)]
+        if len(compatible) > 1:
+            raise AmbiguousAccountError(
+                "This account has more than one Profile (one per organisation) and this token "
+                "doesn't say which organisation it belongs to. Re-authenticate the Profile you "
+                "mean with `claude-unlimited reauth` instead.")
+        return compatible[0] if compatible else None
+    known = {p.id: profile_org_uuid(p) for p in candidates}
+    exact = next((p for p in candidates if known[p.id] == org_uuid), None)
+    if exact is not None:
+        return exact
+    return next((p for p in candidates
+                 if known[p.id] is None and plans_can_share_organization(p.plan, plan)), None)
+
+
+def find_by_account_uuid(account_uuid: str, *, kind: str, org_uuid: Optional[str] = None,
+                         plan: Optional[str] = None) -> Optional[Profile]:
     """Dedup key for OAuth Profiles: re-importing or re-running
     `add-account` for an already-added account must update its credential
     rather than create a duplicate row. Scoped by kind, so one kind's login
     never overwrites another kind's Profile that stores the same id."""
-    return next((p for p in load_pool().profiles if p.account_uuid == account_uuid and p.kind == kind), None)
+    profiles = load_pool().profiles
+    if kind == "oauth":
+        return match_oauth_profile(profiles, account_uuid, org_uuid, plan)
+    return next((p for p in profiles if p.account_uuid == account_uuid and p.kind == kind), None)
 
 
 def update_credential(profile_id: str, credential: str, *, refresh_token: Optional[str] = None,
@@ -233,6 +304,7 @@ def create_profile(
     token_threshold: Optional[int] = None,
     tag_color: Optional[str] = None,
     account_uuid: Optional[str] = None,
+    org_uuid: Optional[str] = None,
     plan: Optional[str] = None,
     refresh_token: Optional[str] = None,
     expires_at: Optional[int] = None,
@@ -291,6 +363,7 @@ def create_profile(
         token_threshold=token_threshold,
         tag_color=tag_color,
         account_uuid=account_uuid,
+        org_uuid=org_uuid if kind == "oauth" and isinstance(org_uuid, str) and org_uuid else None,
         plan=plan,
         claude_config_dir=claude_config_dir,
         codex_home=codex_home,
@@ -345,28 +418,62 @@ def create_profile(
     return profile
 
 
+_PLAN_LABELS = {"ultra": "Ultra", "max": "Max", "pro": "Pro", "team": "Team",
+                "team_premium": "Team Premium", "enterprise": "Enterprise"}
+
+
+def _name_apart_from_siblings(name: str, org_name: Optional[str], plan: Optional[str]) -> str:
+    taken = {p.name.strip().lower() for p in load_pool().profiles}
+    if name.strip().lower() not in taken:
+        return name
+    plan_label = _PLAN_LABELS.get(plan or "")
+    for label in filter(None, (plan_label, org_name, f"{plan_label} · {org_name}" if plan_label and org_name else None)):
+        candidate = f"{name} ({label})"[:80]
+        if candidate.strip().lower() not in taken:
+            return candidate
+    return name
+
+
+def _record_known_organizations(account_uuid: str, matched_id: Optional[str], org_uuid: Optional[str]) -> None:
+    with CONFIG_LOCK:
+        pool = load_pool()
+        changed = False
+        for index, p in enumerate(pool.profiles):
+            if p.kind != "oauth" or p.account_uuid != account_uuid or p.org_uuid:
+                continue
+            known = org_uuid if p.id == matched_id else _login_dir_org_uuid(p)
+            if known:
+                pool.profiles[index] = replace(p, org_uuid=known)
+                changed = True
+        if changed:
+            save_pool(pool)
+
+
 def upsert_oauth_profile(*, name: str, account_uuid: str, credential: str, plan: Optional[str] = None,
                           refresh_token: Optional[str] = None, expires_at: Optional[int] = None,
-                          claude_config_dir: Optional[str] = None) -> tuple[Profile, bool]:
+                          claude_config_dir: Optional[str] = None, org_uuid: Optional[str] = None,
+                          org_name: Optional[str] = None) -> tuple[Profile, bool]:
     """The single dedup-and-upsert path every OAuth-adding flow shares (CLI
     `add-account`, "Import current login"): create a new Profile for this
-    account_uuid, or, if one is already registered, refresh its credential
-    and keep its plan and claude_config_dir current.
+    account_uuid and organisation, or, if one is already registered, refresh
+    its credential and keep its plan and claude_config_dir current.
 
     Returns (profile, reused). reused=True means an existing Profile was
     refreshed in place, not that anything new was added."""
-    existing = find_by_account_uuid(account_uuid, kind="oauth")
+    existing = find_by_account_uuid(account_uuid, kind="oauth", org_uuid=org_uuid, plan=plan)
+    _record_known_organizations(account_uuid, existing.id if existing else None, org_uuid)
     if existing is not None:
         update_credential(existing.id, credential, refresh_token=refresh_token, expires_at=expires_at)
         changes = {k: v for k, v in {"plan": plan, "claude_config_dir": claude_config_dir}.items() if v is not None}
         if existing.token_expires_at is not None:
             # A full login replaced a long-lived setup-token token.
             changes["token_expires_at"] = None
-        updated = update_profile(existing.id, **changes) if changes else existing
+        updated = update_profile(existing.id, **changes) if changes else load_pool().get(existing.id)
         _retire_replaced_login_dirs(existing, updated)
         return updated, True
 
-    profile = create_profile(name=name, kind="oauth", credential=credential, account_uuid=account_uuid,
+    profile = create_profile(name=_name_apart_from_siblings(name, org_name, plan), kind="oauth",
+                              credential=credential, account_uuid=account_uuid, org_uuid=org_uuid,
                               plan=plan, refresh_token=refresh_token, expires_at=expires_at,
                               claude_config_dir=claude_config_dir)
     return profile, False
