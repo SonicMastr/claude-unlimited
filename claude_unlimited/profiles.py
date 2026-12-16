@@ -423,7 +423,7 @@ _PLAN_LABELS = {"ultra": "Ultra", "max": "Max", "pro": "Pro", "team": "Team",
 
 
 def _name_apart_from_siblings(name: str, org_name: Optional[str], plan: Optional[str]) -> str:
-    taken = {p.name.strip().lower() for p in load_pool().profiles}
+    taken = {p.name.strip().lower() for p in load_pool().profiles if p.kind == "oauth"}
     if name.strip().lower() not in taken:
         return name
     plan_label = _PLAN_LABELS.get(plan or "")
