@@ -2034,6 +2034,15 @@ def _prime_profile(profile_id: str) -> None:
         return
 
     _record_ping(profile, result)
+    _read_model_limits_once(profile)
+
+
+def _read_model_limits_once(profile) -> None:
+    try:
+        if usage_probe.provider_for(profile) is not None and profile.token_expires_at is None:
+            _probe_usage(profile)
+    except Exception:  # noqa: BLE001 - priming is best-effort by design
+        pass
 
 
 def _prime_profile_async(profile_id: str) -> None:

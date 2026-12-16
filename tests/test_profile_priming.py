@@ -192,3 +192,28 @@ def test_a_transient_failure_is_still_discarded(monkeypatch):
     for status in (429, 500, 503, 418):
         daemon._record_ping(_oauth_profile(), {"ok": False, "status": status, "headers": {}})
     assert observed == []
+
+
+def test_priming_reads_the_per_model_limits_too(monkeypatch):
+    profile = _oauth_profile()
+    read = []
+    monkeypatch.setattr(daemon.profile_repo, "list_profiles", lambda: [profile])
+    monkeypatch.setattr(daemon, "_resolved_credential", lambda p: "token")
+    monkeypatch.setattr(daemon.connection_test, "test_connection",
+                        lambda pid, credential=None: {"ok": True, "status": 200, "headers": {}})
+    monkeypatch.setattr(daemon, "_record_ping", lambda *a, **k: None)
+    monkeypatch.setattr(daemon, "_probe_usage", lambda p: read.append(p.id))
+
+    daemon._prime_profile("p1")
+
+    assert read == ["p1"]
+
+
+def test_priming_skips_the_limits_read_for_a_token_that_cannot_make_it(monkeypatch):
+    profile = _oauth_profile(token_expires_at=1)
+    read = []
+    monkeypatch.setattr(daemon, "_probe_usage", lambda p: read.append(p.id))
+
+    daemon._read_model_limits_once(profile)
+
+    assert read == []
