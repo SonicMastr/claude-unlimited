@@ -83,6 +83,28 @@ def test_proxy_request_with_correct_placeholder_token_succeeds(running_proxy_ser
         assert json.loads(resp.read()) == {"ok": True}
 
 
+def test_proxy_request_with_the_token_as_an_api_key_succeeds(running_proxy_server):
+    token = placeholder_token.get_or_create()
+    req = urllib.request.Request(
+        f"{running_proxy_server}/v1/messages", data=b"{}", method="POST",
+        headers={"x-api-key": token},
+    )
+    with urllib.request.urlopen(req, timeout=2) as resp:
+        assert resp.status == 200
+
+
+def test_proxy_request_with_a_wrong_api_key_is_401(running_proxy_server):
+    req = urllib.request.Request(
+        f"{running_proxy_server}/v1/messages", data=b"{}", method="POST",
+        headers={"x-api-key": "wrong-token"},
+    )
+    try:
+        urllib.request.urlopen(req, timeout=2)
+        assert False, "expected 401"
+    except urllib.error.HTTPError as e:
+        assert e.code == 401
+
+
 def test_proxy_request_with_wrong_placeholder_token_is_401(running_proxy_server):
     req = urllib.request.Request(
         f"{running_proxy_server}/v1/messages", data=b"{}", method="POST",

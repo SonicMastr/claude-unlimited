@@ -1554,6 +1554,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         the session as distributing its branches across accounts."""
         auth = self.headers.get("Authorization", "")
         presented = auth[len("Bearer "):] if auth.startswith("Bearer ") else auth
+        presented = presented or self.headers.get("x-api-key", "")
         if placeholder_token.matches(presented):
             return (session_tokens.SessionGrant(),)
         grant = session_tokens.resolve_grant(presented)
